@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     # and public metrics leak the Python version, live memory and restart
     # times. Enable locally (e.g. for load testing) with METRICS_ENABLED=true.
     metrics_enabled: bool = False
+    # Which commit built the running image. Set in the image at build time by
+    # CI; "dev" means a local build. Never set this in a platform's settings:
+    # an override would make /version lie about what's actually running.
+    app_revision: str = "dev"
 
     # REQUIRED -- no safe default exists (fail fast, not fail open).
     # Comma-separated browser origins, e.g.

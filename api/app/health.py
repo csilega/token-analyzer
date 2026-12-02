@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
+from .config import settings
+
 router = APIRouter()
 
 
@@ -40,3 +42,8 @@ def readiness() -> dict:
     Redis reachability is intentionally NOT checked here; see the
     cache_backend_reachable metric for that signal instead."""
     return {"status": "ready"}
+
+@router.get("/version")
+def version() -> dict[str, str]:
+    """Which build is running -- lets CI verify a deploy actually landed."""
+    return {"revision": settings.app_revision}

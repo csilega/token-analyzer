@@ -114,11 +114,14 @@ jobs:
       packages: write    # only this job may push to the registry
     env:
       IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+    outputs:
+      image_ref: ${{ steps.digest.outputs.ref }}
     steps:
       - uses: actions/checkout@v6
-      - name: Build (labeled with the commit it came from)
+      - name: Build (stamped with the commit it came from)
         run: |
           docker build -t "$IMAGE" \
+            --build-arg APP_REVISION=${{ github.sha }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
             --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
             .
@@ -129,6 +132,39 @@ jobs:
       - name: Push
         run: docker push "$IMAGE"
       - name: Record the digest
+        id: digest
         run: |
+          REF=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
           echo "### Published image" >> "$GITHUB_STEP_SUMMARY"
-          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$REF" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: production   # GitHub keeps a deployment history for this name
+    env:
+      SERVICE_URL: https://token-analyzer-w4qu.onrender.com
+    steps:
+      - name: Ask Render to deploy the exact published digest
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
+        run: curl -fsS --get --data-urlencode "imgURL=$IMAGE_REF" "$HOOK" > /dev/null
+      - name: Verify production is now running this commit
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          live=""
+          for i in $(seq 1 60); do
+            live=$(curl -fs "$SERVICE_URL/version" \
+              | python3 -c "import sys, json; print(json.load(sys.stdin)['revision'])" || true)
+            echo "attempt $i: live='$live'"
+            if [ "$live" = "$EXPECTED" ]; then
+              echo "### Deployed $EXPECTED" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Timed out: production still serves '$live', expected '$EXPECTED'"
+          exit 1

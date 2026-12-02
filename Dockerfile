@@ -32,11 +32,15 @@ ENV HF_HUB_OFFLINE=1
 # 4. Web layer (changes most often)
 COPY api/ api/
 
+# 5. Which commit built this image (CI passes it; local builds say "dev").
+#    LAST on purpose: it changes on every commit, so every layer after it
+#    would be rebuilt every time -- the Part 1 caching rule.
+ARG APP_REVISION=dev
+ENV APP_REVISION=$APP_REVISION
+
 # Everything above stays root-owned: readable by appuser, not writable.
 USER appuser
 
 # Listen on the port the platform assigns ($PORT), defaulting to 8000 locally.
-# Exec-form JSON doesn't expand variables, so a shell does it -- and `exec`
-# replaces that shell with uvicorn, keeping uvicorn as PID 1 so it receives
-# the platform's SIGTERM directly and shuts down gracefully during deploys.
+# `exec` keeps uvicorn as PID 1 so it receives SIGTERM and shuts down gracefully.
 CMD ["sh", "-c", "exec uvicorn api.app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
