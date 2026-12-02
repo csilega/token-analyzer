@@ -21,6 +21,7 @@ handler, which is exactly the signal a timeout-based caller is checking for).
 from __future__ import annotations
 
 from fastapi import APIRouter
+
 from .config import settings
 
 router = APIRouter()
