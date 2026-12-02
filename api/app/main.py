@@ -58,7 +58,13 @@ app.add_middleware(
 cache_backend = InMemoryCacheBackend()  
 
 app.include_router(health_router)
-app.mount("/metrics", make_asgi_app())  # prometheus_client's built-in exposition endpoint
+def mount_metrics(app: FastAPI, enabled: bool) -> None:
+    """Expose Prometheus metrics only when explicitly enabled (off in production)."""
+    if enabled:
+        app.mount("/metrics", make_asgi_app())
+
+
+mount_metrics(app, settings.metrics_enabled)
 
 
 # --- Rate limiting ---------------------------------------------------------

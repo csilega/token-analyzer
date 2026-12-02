@@ -17,6 +17,10 @@ class Settings(BaseSettings):
 
     redis_url: str = "redis://localhost:6379"
     rate_limit: str = "10/minute"
+    # Off unless explicitly enabled: nothing scrapes /metrics in production,
+    # and public metrics leak the Python version, live memory and restart
+    # times. Enable locally (e.g. for load testing) with METRICS_ENABLED=true.
+    metrics_enabled: bool = False
 
     # REQUIRED -- no safe default exists (fail fast, not fail open).
     # Comma-separated browser origins, e.g.
