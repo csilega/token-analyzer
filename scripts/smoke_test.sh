@@ -31,4 +31,8 @@ curl -fs http://localhost:8080/health/live
 curl -fs -X POST http://localhost:8080/analyze -H 'Content-Type: application/json' \
   -d '{"text": "hello world", "model": "gpt-4"}' >/dev/null
 
+echo "== /metrics is not exposed by default"
+code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/metrics/)
+test "$code" = "404"
+
 echo "Smoke test passed"

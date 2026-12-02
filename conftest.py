@@ -11,6 +11,7 @@ import pytest
 # Required by api.app.config.Settings. setdefault: a real environment
 # variable (e.g. set by CI) still wins over this test default.
 os.environ.setdefault("CORS_ALLOW_ORIGINS", "http://localhost:5173")
+os.environ["METRICS_ENABLED"] = "false"
 
 
 def _cl100k_reachable() -> bool:
