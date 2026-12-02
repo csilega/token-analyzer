@@ -4,6 +4,8 @@ against hand-built fake clients (healthy and down): no real Redis needed.
 The 'down' tests are the evidence for Milestone 6's claim that a Redis
 outage degrades to a cache miss and never breaks a request.
 """
+import pytest
+
 from token_analyzer.caching.cache_backend import InMemoryCacheBackend, RedisCacheBackend
 from token_analyzer.observability.metrics import CACHE_BACKEND_REACHABLE
 
@@ -72,6 +74,48 @@ def test_in_memory_mutating_original_after_set_cannot_corrupt_cache():
     original["tokens"][0]["text"] = "CORRUPTED"
     assert cache.get("k")["tokens"][0]["text"] == "hi"
 
+
+def _result(n_tokens: int) -> dict:
+    return {"tokens": [{"token_id": i, "text": "a"} for i in range(n_tokens)]}
+
+
+def test_oversized_result_is_never_cached():
+    cache = InMemoryCacheBackend(max_total_tokens=100, max_entry_tokens=10)
+    cache.set("big", _result(11))
+    assert cache.get("big") is None
+
+
+def test_budget_evicts_least_recently_used():
+    cache = InMemoryCacheBackend(max_total_tokens=10, max_entry_tokens=10)
+    cache.set("a", _result(4))
+    cache.set("b", _result(4))
+    cache.get("a")               # "a" is now more recently used than "b"
+    cache.set("c", _result(4))   # 12 > 10: evict the LRU entry, which is "b"
+    assert cache.get("b") is None
+    assert cache.get("a") is not None
+    assert cache.get("c") is not None
+
+
+def test_replacing_a_key_does_not_double_count():
+    cache = InMemoryCacheBackend(max_total_tokens=10, max_entry_tokens=10)
+    cache.set("a", _result(6))
+    cache.set("a", _result(6))   # same key again: still 6 total, not 12
+    cache.set("b", _result(4))   # 10 total: fits, nothing evicted
+    assert cache.get("a") is not None
+    assert cache.get("b") is not None
+
+
+def test_entry_limit_cannot_exceed_total_budget():
+    with pytest.raises(ValueError):
+        InMemoryCacheBackend(max_total_tokens=5, max_entry_tokens=10)
+
+
+def test_expired_eviction_frees_budget():
+    cache = InMemoryCacheBackend(max_total_tokens=10, max_entry_tokens=10)
+    cache.set("old", _result(10), ttl_seconds=0)
+    assert cache.get("old") is None    # the read evicts it lazily
+    cache.set("new", _result(10))      # needs the entire budget
+    assert cache.get("new") is not None
 
 # ---------- RedisCacheBackend: healthy ----------
 

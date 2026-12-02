@@ -19,6 +19,7 @@ import copy
 import json
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from typing import Optional, Protocol
 
 
@@ -40,42 +41,67 @@ class CacheBackend(ABC):
 
 
 class InMemoryCacheBackend(CacheBackend):
-    """Process-local cache backed by a plain dict.
+    """Process-local cache backed by an OrderedDict, bounded by token weight.
 
     Used for local development and as the default in tests (no external
-    dependency, no network) — mirrors Milestone 3's FakeAdapter reasoning:
-    a red test here should mean "my caching logic is wrong," not "Redis
-    wasn't running." NOT shared across multiple server processes — see the
-    Milestone 6 knowledge_graph.md entry for why that's a hit-rate problem,
-    not a correctness one, given /analyze's determinism.
+    dependency, no network) -- mirrors Milestone 3's FakeAdapter reasoning.
+    NOT shared across multiple server processes -- a hit-rate problem, not a
+    correctness one, given /analyze's determinism.
 
-    Deliberately deep-copies on both set() and get() even though nothing in
-    this process *currently* mutates a returned result — this makes the
-    aliasing bug (a caller mutating a cache-shared object and corrupting it
-    for every future caller) structurally impossible rather than merely
-    against the rules, at negligible cost for this project's data sizes.
-    This also keeps behavior identical to RedisCacheBackend, which gets this
-    guarantee for free via serialization.
+    Bounded (Milestone 8): an unbounded dict with lazy TTL eviction grows
+    forever on a stream of unique texts, until a memory-limited platform
+    OOM-kills the process. Three rules keep memory bounded:
+      - Admission: results heavier than max_entry_tokens are never cached
+        (a near-cap text is almost never requested twice).
+      - Budget: total weight across entries never exceeds max_total_tokens.
+      - Eviction: least recently used entries go first. This also clears
+        expired entries nobody reads again, which lazy TTL alone never did.
+    Weight = token count, because per-token data dominates entry memory.
+
+    Deep-copies on both set() and get(), so a caller mutating a returned
+    result can never corrupt the cached copy -- the same guarantee
+    RedisCacheBackend gets for free via serialization.
     """
 
-    def __init__(self) -> None:
-        self._store: dict[str, tuple[dict, Optional[float]]] = {}
+    def __init__(self, max_total_tokens: int = 200_000, max_entry_tokens: int = 10_000) -> None:
+        if max_entry_tokens > max_total_tokens:
+            raise ValueError("max_entry_tokens cannot exceed max_total_tokens")
+        self._store: OrderedDict[str, tuple[dict, Optional[float], int]] = OrderedDict()
+        self._max_total_tokens = max_total_tokens
+        self._max_entry_tokens = max_entry_tokens
+        self._total_tokens = 0
+
+    @staticmethod
+    def _weight(value: dict) -> int:
+        # At least 1, so every entry -- even an empty result -- has a cost.
+        return max(1, len(value.get("tokens", ())))
+
+    def _evict(self, key: str) -> None:
+        _, _, weight = self._store.pop(key)
+        self._total_tokens -= weight
 
     def get(self, key: str) -> Optional[dict]:
         entry = self._store.get(key)
         if entry is None:
             return None
-        value, expires_at = entry
+        value, expires_at, _ = entry
         if expires_at is not None and time.monotonic() >= expires_at:
-            # Expired: evict lazily on read rather than running a background
-            # sweep — simplest correct behavior for this project's scale.
-            del self._store[key]
+            self._evict(key)
             return None
+        self._store.move_to_end(key)  # mark as most recently used
         return copy.deepcopy(value)
 
     def set(self, key: str, value: dict, ttl_seconds: Optional[int] = None) -> None:
+        weight = self._weight(value)
+        if weight > self._max_entry_tokens:
+            return  # admission policy: too large to be worth keeping
+        if key in self._store:
+            self._evict(key)  # replacing: don't count the old copy twice
         expires_at = time.monotonic() + ttl_seconds if ttl_seconds is not None else None
-        self._store[key] = (copy.deepcopy(value), expires_at)
+        self._store[key] = (copy.deepcopy(value), expires_at, weight)
+        self._total_tokens += weight
+        while self._total_tokens > self._max_total_tokens:
+            self._evict(next(iter(self._store)))  # first item = least recently used
 
 
 class RedisLikeClient(Protocol):
