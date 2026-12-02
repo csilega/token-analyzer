@@ -35,4 +35,8 @@ COPY api/ api/
 # Everything above stays root-owned: readable by appuser, not writable.
 USER appuser
 
-CMD ["uvicorn", "api.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Listen on the port the platform assigns ($PORT), defaulting to 8000 locally.
+# Exec-form JSON doesn't expand variables, so a shell does it -- and `exec`
+# replaces that shell with uvicorn, keeping uvicorn as PID 1 so it receives
+# the platform's SIGTERM directly and shuts down gracefully during deploys.
+CMD ["sh", "-c", "exec uvicorn api.app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
