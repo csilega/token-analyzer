@@ -143,28 +143,19 @@ jobs:
     needs: publish
     runs-on: ubuntu-latest
     environment: production   # GitHub keeps a deployment history for this name
+    concurrency:
+      group: production       # never two deploys/rollbacks at once
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write         # to move the :production tag
     env:
       SERVICE_URL: https://token-analyzer-w4qu.onrender.com
     steps:
-      - name: Ask Render to deploy the exact published digest
+      - uses: actions/checkout@v6
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Deploy, verify, and move :production
         env:
-          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
-          IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
-        run: curl -fsS --get --data-urlencode "imgURL=$IMAGE_REF" "$HOOK" > /dev/null
-      - name: Verify production is now running this commit
-        env:
-          EXPECTED: ${{ github.sha }}
-        run: |
-          live=""
-          for i in $(seq 1 60); do
-            live=$(curl -fs "$SERVICE_URL/version" \
-              | python3 -c "import sys, json; print(json.load(sys.stdin)['revision'])" || true)
-            echo "attempt $i: live='$live'"
-            if [ "$live" = "$EXPECTED" ]; then
-              echo "### Deployed $EXPECTED" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "Timed out: production still serves '$live', expected '$EXPECTED'"
-          exit 1
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: bash scripts/deploy.sh "${{ needs.publish.outputs.image_ref }}" "${{ github.sha }}"

@@ -1,0 +1,53 @@
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "Full 40-character commit SHA of the release to restore"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SERVICE_URL: https://token-analyzer-w4qu.onrender.com
+      TARGET_SHA: ${{ inputs.commit_sha }}   # via env, never pasted into a script
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate input
+        run: |
+          if ! [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "commit_sha must be a full 40-character lowercase hex SHA"; exit 1
+          fi
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Resolve the release's exact digest
+        id: resolve
+        run: |
+          TAG="ghcr.io/${{ github.repository }}:sha-$TARGET_SHA"
+          docker pull "$TAG"
+          REF=$(docker inspect --format '{{index .RepoDigests 0}}' "$TAG")
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "### Rolling back to $TARGET_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "$REF" >> "$GITHUB_STEP_SUMMARY"
+      - name: Deploy, verify, and move :production
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: bash scripts/deploy.sh "${{ steps.resolve.outputs.ref }}" "$TARGET_SHA"
+      - name: Remind -- main is now a trap
+        run: |
+          echo "### Next step: open a revert PR now" >> "$GITHUB_STEP_SUMMARY"
+          echo "main still contains the bad commit; the next merge redeploys it." >> "$GITHUB_STEP_SUMMARY"
+          +
