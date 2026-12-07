@@ -50,4 +50,3 @@ jobs:
         run: |
           echo "### Next step: open a revert PR now" >> "$GITHUB_STEP_SUMMARY"
           echo "main still contains the bad commit; the next merge redeploys it." >> "$GITHUB_STEP_SUMMARY"
-          +
