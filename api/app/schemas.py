@@ -14,25 +14,20 @@ from pydantic import BaseModel, Field
 
 from token_analyzer.registry import SUPPORTED_MODELS
 
-# Upper bound on submitted text length, in characters. STOPGAP -- see below.
+# Upper bound on submitted text length, in characters: a cheap FIRST gate only.
 #
-# Memory, not CPU, is what a large request exhausts, and memory grows with
-# TOKENS, not characters. Measured with scripts/memory_worst_case.sh under
-# production's 512 MiB limit (one /compare request listing every model):
+# The real memory limit is the token budget (api/app/admission.py), because
+# memory grows with tokens, and tokens per character ranges from ~0.13 to ~4.
+# This cap exists because counting tokens means running encode(), whose cost
+# grows with input size: without it, a huge body would be received, parsed and
+# tokenized before it could be rejected.
 #
-#   - Densest text found: rare 4-byte CJK (Extension B), ~4 tokens per char
-#     on byte-level BPE models (3.48 averaged across all six models). The
-#     previous cap assumed ~4 chars per token -- off by ~16x.
-#   - Peak memory ~= 224 MiB (tokenizers loaded) + ~550 bytes per token.
-#   - 10,000 chars -> 208k tokens -> 333 MiB peak: passes with headroom.
-#   - 25,000 chars -> 521k tokens -> 497 MiB: passes with ~3% to spare.
-#   - 50,000 chars and the old 512,000 cap: kernel OOM-kills the server.
-#
-# 10,000 chars is the mitigation, not the fix: a character cap cannot be both
-# safe for dense text and generous for English (~0.25 tokens per char). The
-# proper fix limits tokens per request and tokens in flight. CI runs
-# memory_worst_case.sh at this cap, so it cannot be raised without proof.
-MAX_TEXT_LENGTH = 10_000
+# 100,000 chars: English (~0.25 tokens/char) is ~25k tokens per model, ~150k
+# across all six -- the per-request token budget, so the two limits describe the
+# same request. Dense text (~4 tokens/char) is rejected after counting, under a
+# bounded reservation (measured: ~270 MiB peak). CI runs memory_worst_case.sh.
+# (History: 512,000 chars OOM-killed the server; 10,000 was the stopgap.)
+MAX_TEXT_LENGTH = 100_000
 MAX_MODELS_PER_COMPARE = len(SUPPORTED_MODELS)
 
 
@@ -74,3 +69,15 @@ class UnsupportedModelErrorResponse(BaseModel):
 
 class CompareResponse(BaseModel):
     results: dict[str, AnalyzeSuccessResponse | AnalyzeErrorResponse]
+
+
+class TooManyTokensErrorResponse(BaseModel):
+    error: Literal["too_many_tokens"] = "too_many_tokens"
+    detail: str
+    token_count_at_least: int
+    limit: int
+
+
+class ServerBusyErrorResponse(BaseModel):
+    error: Literal["server_busy"] = "server_busy"
+    detail: str

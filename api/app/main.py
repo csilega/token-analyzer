@@ -13,12 +13,13 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from prometheus_client import make_asgi_app
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
+from api.app.admission import Admission, ServerBusyError, TokenBudget, TooManyTokensError
 from api.app.health import router as health_router
 from token_analyzer.analyzer import AnalysisError as LibAnalysisError
 from token_analyzer.analyzer import analyze, compare
@@ -37,7 +38,9 @@ from .schemas import (
     AnalyzeSuccessResponse,
     CompareRequest,
     CompareResponse,
+    ServerBusyErrorResponse,
     TokenStringResponse,
+    TooManyTokensErrorResponse,
     UnsupportedModelErrorResponse,
 )
 
@@ -55,7 +58,18 @@ app.add_middleware(
 )
 # Ready to switch when needed: 
 # RedisCacheBackend(redis.Redis.from_url(settings.redis_url))
-cache_backend = InMemoryCacheBackend()  
+# Cached results stay in memory OUTSIDE the token budget (they belong to no
+# request), so the cache's limit is part of the memory budget too. 100k tokens:
+# with the default 200k, a full cache plus two worst-case requests peaked at
+# 423 MiB of process memory -- too little margin under 512 MiB for a stable check.
+cache_backend = InMemoryCacheBackend(max_total_tokens=100_000)
+
+# Memory admission control, in tokens -- see api/app/admission.py.
+admission = Admission(
+    TokenBudget(settings.token_budget_in_flight),
+    per_request=settings.token_budget_per_request,
+    wait_seconds=settings.admission_wait_seconds,
+)
 
 app.include_router(health_router)
 def mount_metrics(app: FastAPI, enabled: bool) -> None:
@@ -128,6 +142,40 @@ async def token_analyzer_error_handler(request: Request, exc: TokenAnalyzerError
     return JSONResponse(status_code=500, content={"error": "internal_error",
                                                   "detail": "Internal error."})
 
+@app.exception_handler(TooManyTokensError)
+async def too_many_tokens_handler(request: Request, exc: TooManyTokensError):
+    # 4xx: the request itself is too big; retrying it unchanged can never succeed.
+    return JSONResponse(
+        status_code=413,
+        content=TooManyTokensErrorResponse(
+            detail="Text produces too many tokens across the requested models. "
+            "Send less text or fewer models.",
+            token_count_at_least=exc.token_count_at_least,
+            limit=exc.limit,
+        ).model_dump(),
+    )
+
+
+@app.exception_handler(ServerBusyError)
+async def server_busy_handler(request: Request, exc: ServerBusyError):
+    # 503, not 429: the server is out of room right now, whoever is asking;
+    # this client did nothing wrong and the same request can succeed later.
+    logger.warning("request shed: in-flight token budget full")
+    return JSONResponse(
+        status_code=503,
+        content=ServerBusyErrorResponse(detail="Server is busy. Retry later.").model_dump(),
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+# Declared per route so the generated OpenAPI spec (and the frontend's types) know
+# these responses exist: exception handlers are invisible to the spec generator.
+_ADMISSION_RESPONSES = {
+    413: {"model": TooManyTokensErrorResponse, "description": "Too many tokens"},
+    503: {"model": ServerBusyErrorResponse, "description": "Busy; see Retry-After"},
+}
+
+
 # --- Helpers -------------------------------------------------------------
 def _to_success_response(result) -> AnalyzeSuccessResponse:
     """Convert a library AnalysisResult -> the public AnalyzeSuccessResponse."""
@@ -147,10 +195,13 @@ def _to_success_response(result) -> AnalyzeSuccessResponse:
 @app.post(
     "/analyze",
     response_model=AnalyzeSuccessResponse,
-    responses={404: {"model": UnsupportedModelErrorResponse, "description": "Unsupported model"}},
+    responses={
+        404: {"model": UnsupportedModelErrorResponse, "description": "Unsupported model"},
+        **_ADMISSION_RESPONSES,
+    },
 )
 @limiter.limit(settings.rate_limit)
-def analyze_endpoint(request: Request, body: AnalyzeRequest) -> AnalyzeSuccessResponse:
+def analyze_endpoint(request: Request, body: AnalyzeRequest) -> Response:
     # Plain `def`, not `async def`: analyze() is 100% CPU-bound (the
     # tokenizer's one-time network fetch is already cached by
     # get_adapter()'s lru_cache from Milestone 3 -- nothing left here to
@@ -169,32 +220,47 @@ def analyze_endpoint(request: Request, body: AnalyzeRequest) -> AnalyzeSuccessRe
     # already guarantees body.text is a str before this line runs.
     # UnsupportedModelError is intentionally left to escape uncaught: the
     # global exception_handler above catches it and returns 404.
-    result = analyze_cached(body.text, body.model, cache_backend, analyze_fn=analyze)
-    logger.info(f"analyze succeeded: model={body.model} token_count={result.token_count}")
-    return _to_success_response(result)
+    #
+    # admit() reserves this request's tokens from the in-flight budget for the
+    # duration of the work and releases them on every path (413/503 raise first).
+    # The JSON is rendered INSIDE the reservation: returning the Pydantic object
+    # would let FastAPI re-validate and serialize it after the budget is released.
+    with admission.admit(body.text, [body.model]):
+        result = analyze_cached(body.text, body.model, cache_backend, analyze_fn=analyze)
+        payload = _to_success_response(result).model_dump_json()
+        token_count = result.token_count
+        del result  # free the per-token objects before the reservation is released
+    logger.info(f"analyze succeeded: model={body.model} token_count={token_count}")
+    return Response(content=payload, media_type="application/json")
 
 
-@app.post("/compare", response_model=CompareResponse)
+@app.post("/compare", response_model=CompareResponse, responses=_ADMISSION_RESPONSES)
 @limiter.limit(settings.rate_limit)
-def compare_endpoint(request: Request, body: CompareRequest) -> CompareResponse:
+def compare_endpoint(request: Request, body: CompareRequest) -> Response:
     # compare() never raises UnsupportedModelError itself -- it catches
     # per-model TokenAnalyzerError internally and stores an AnalysisError
     # in that model's slot instead (Milestone 3's partial-failure
     # isolation). So every entry here is guaranteed success-or-error,
     # never an uncaught exception -- there is no 404 case for this route.
-    raw_results = compare(body.text, body.models)
+    #
+    # The token budget covers every model in the request: their results are all
+    # held at once. Models that can't be loaded are skipped when counting and
+    # reported per model by compare(), as before.
+    with admission.admit(body.text, body.models, skip_failures=True):
+        raw_results = compare(body.text, body.models)
 
-    shaped: dict[str, AnalyzeSuccessResponse | AnalyzeErrorResponse] = {}
-    for model_name, result in raw_results.items():
-        if isinstance(result, LibAnalysisError):
-            shaped[model_name] = AnalyzeErrorResponse(
-                model_name=result.model_name, error=result.error
-            )
-        else:
-            shaped[model_name] = _to_success_response(result)
+        shaped: dict[str, AnalyzeSuccessResponse | AnalyzeErrorResponse] = {}
+        for model_name, result in raw_results.items():
+            if isinstance(result, LibAnalysisError):
+                shaped[model_name] = AnalyzeErrorResponse(
+                    model_name=result.model_name, error=result.error
+                )
+            else:
+                shaped[model_name] = _to_success_response(result)
+        payload = CompareResponse(results=shaped).model_dump_json()
+        total = len(shaped)
+        succeeded = sum(1 for r in shaped.values() if r.status == "success")
+        del raw_results, shaped  # free the per-token objects before the reservation is released
 
-    logger.info(
-        f"compare finished: total={len(shaped)} "
-        f"succeeded={sum(1 for r in shaped.values() if r.status == 'success')}"
-    )
-    return CompareResponse(results=shaped)
+    logger.info(f"compare finished: total={total} succeeded={succeeded}")
+    return Response(content=payload, media_type="application/json")

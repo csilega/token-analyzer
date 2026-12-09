@@ -31,6 +31,7 @@ Saving any change here makes Render redeploy `:production`. After a change, chec
 | `METRICS_ENABLED` | **not set** | Defaults to false: `/metrics` is not exposed. Nothing scrapes it, and public metrics leak the Python version, live memory and restart times. Re-enable only behind access control once a scraper exists. |
 | `APP_REVISION` | **never set** | Baked into the image by CI. Setting it here would make `/version` report the wrong release. |
 | `PORT` | **not set** | Provided by Render. |
+| `TOKEN_BUDGET_PER_REQUEST`, `TOKEN_BUDGET_IN_FLIGHT`, `ADMISSION_WAIT_SECONDS` | **not set** | Defaults (150,000 / 300,000 tokens, 2 s) are sized for this 512 MB instance: two concurrent worst-case requests peaked at 362–374 MiB of process memory over 4 runs; 200,000 / 400,000 reached 477 MiB. Changing the instance size means re-measuring with `scripts/memory_worst_case.sh` before changing these. |
 
 ### `FORWARDED_ALLOW_IPS`
 
