@@ -3,6 +3,8 @@ import uuid
 
 from locust import HttpUser, between, task
 
+from api.app.schemas import MAX_TEXT_LENGTH  # run from the repo root
+
 MODELS = ["gpt-4", "gpt-4-turbo", "gpt-4o", "gpt-3.5-turbo", "bert-base-uncased", "gpt2"]
 
 CACHE_FRIENDLY_TEXTS = [
@@ -11,7 +13,9 @@ CACHE_FRIENDLY_TEXTS = [
     "def hello_world():\n    print('hello, world')",
 ]
 
-NEAR_CAP_TEXT = "a" * 500_000
+# Repeated "a" compresses to very few tokens; this measures latency at the cap's
+# length, not the memory worst case (that is scripts/memory_worst_case.sh).
+NEAR_CAP_TEXT = "a" * (MAX_TEXT_LENGTH - 100)
 
 
 class TokenAnalyzerUser(HttpUser):

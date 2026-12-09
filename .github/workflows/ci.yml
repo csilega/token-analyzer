@@ -77,6 +77,8 @@ jobs:
         run: docker build -t token-analyzer:ci .
       - name: Smoke test
         run: bash scripts/smoke_test.sh token-analyzer:ci
+      - name: Worst-case memory at the input cap (512 MiB, no swap)
+        run: bash scripts/memory_worst_case.sh token-analyzer:ci
 
   audit:
     if: github.event_name == 'pull_request'
@@ -127,6 +129,8 @@ jobs:
             .
       - name: Smoke test the exact image we are about to push
         run: bash scripts/smoke_test.sh "$IMAGE"
+      - name: Worst-case memory check on the exact image we are about to push
+        run: bash scripts/memory_worst_case.sh "$IMAGE"
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: Push
