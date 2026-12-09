@@ -160,3 +160,65 @@ def test_analyze_model_with_no_pricing_returns_null_cost(client, monkeypatch):
     # Must be present AND null -- not missing, and not a fabricated 0.0.
     assert "estimated_cost_usd" in body
     assert body["estimated_cost_usd"] is None
+
+# --- Admission control (token budgets) ---------------------------------------
+
+
+@pytest.fixture
+def small_budget(monkeypatch, client):
+    """A tiny budget so the fake adapter's word counts can exceed it."""
+    import api.app.main as main_module
+    from api.app.admission import Admission, TokenBudget
+
+    budget = TokenBudget(10)
+    monkeypatch.setattr(
+        main_module, "admission", Admission(budget, per_request=5, wait_seconds=0.05)
+    )
+    return budget
+
+
+def test_analyze_over_token_budget_returns_413(client, small_budget):
+    r = client.post("/analyze", json={"text": "one two three four five six", "model": "gpt-4"})
+    assert r.status_code == 413
+    body = r.json()
+    assert body["error"] == "too_many_tokens"
+    assert body["token_count_at_least"] == 6
+    assert body["limit"] == 5
+    assert small_budget.in_use == 0
+
+
+def test_compare_counts_tokens_across_all_models(client, small_budget):
+    # 3 words x 2 models = 6 tokens > 5, though each model alone would fit.
+    r = client.post("/compare", json={"text": "one two three", "models": ["gpt-4", "gpt-4-turbo"]})
+    assert r.status_code == 413
+    assert small_budget.in_use == 0
+
+
+def test_compare_skips_unsupported_models_when_counting(client, small_budget):
+    r = client.post("/compare", json={"text": "one two three", "models": ["gpt-4", "nope"]})
+    assert r.status_code == 200
+    assert r.json()["results"]["nope"]["status"] == "error"
+
+
+def test_full_in_flight_budget_returns_503_with_retry_after(client, small_budget):
+    small_budget.acquire(10, timeout=0)  # every token already in flight
+    try:
+        r = client.post("/analyze", json={"text": "hi", "model": "gpt-4"})
+    finally:
+        small_budget.release(10)
+    assert r.status_code == 503
+    assert r.json()["error"] == "server_busy"
+    assert int(r.headers["Retry-After"]) > 0
+
+
+def test_admitted_request_releases_its_budget(client, small_budget):
+    r = client.post("/analyze", json={"text": "one two", "model": "gpt-4"})
+    assert r.status_code == 200
+    assert small_budget.in_use == 0
+
+
+def test_text_over_the_character_cap_is_rejected_before_counting(client):
+    from api.app.schemas import MAX_TEXT_LENGTH
+
+    r = client.post("/analyze", json={"text": "a" * (MAX_TEXT_LENGTH + 1), "model": "gpt-4"})
+    assert r.status_code == 422

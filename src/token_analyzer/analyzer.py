@@ -94,3 +94,40 @@ def compare(
         except TokenAnalyzerError as e:
             results[model_name] = AnalysisError(model_name=model_name, error=str(e))
     return results
+
+
+def count_tokens(
+    text: str,
+    model_names: list[str],
+    *,
+    stop_after: int | None = None,
+    skip_failures: bool = False,
+) -> int:
+    """
+    Total token count of `text` across `model_names` -- the cheap pre-check
+    that runs before the expensive work.
+
+    Uses encode() only: a list of integer IDs (~36 bytes per token), not the
+    per-token strings, dataclasses and response objects that make the full
+    pipeline cost ~550 bytes per token.
+
+    stop_after: return as soon as the running total exceeds this value. The
+        caller only needs to know the request is too big, not by how much, so
+        an oversized request is rejected after encoding one or two models
+        instead of all of them. The returned value is then a lower bound.
+    skip_failures: ignore models whose adapter can't be built (unsupported or
+        failed to load). compare() reports those per model; analyze() callers
+        should leave this False so the real error surfaces.
+    """
+    total = 0
+    for model_name in model_names:
+        try:
+            adapter = get_adapter(model_name)
+        except TokenAnalyzerError:
+            if skip_failures:
+                continue
+            raise
+        total += len(adapter.encode(text))
+        if stop_after is not None and total > stop_after:
+            return total
+    return total
